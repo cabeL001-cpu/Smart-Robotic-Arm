@@ -5,6 +5,9 @@
 （`heading.correct_heading` 读 `snapshot_gyro`），不用磁力计或 AHRS 航向。
 默认参数对应 south_route.py 的场地路线；source 文件均不改动，这里只复用
 tag_route 的 TagRanger 和 heading 的转向函数。
+
+`drive_to_board()` 是给总控复用的整条路线函数：串口、IMU 和前摄由调用方打开，
+路线本身只负责运动。
 """
 
 import argparse
@@ -19,7 +22,7 @@ else:
     from vision.field import Field
 
 from . import DEFAULT_PORT, MotionBlocked, ReconnectLink, avoidance, move, stop_wheels
-from .heading import correct_heading, turn_to
+from .heading import correct_heading, read_heading, turn_to
 from .nav_sensors import open_imu
 from .tag_route import TagRanger
 
@@ -28,10 +31,18 @@ NORTH_M = .435
 TURN_DEG = 85.5
 
 
+def _log(message):
+    print(message, flush=True)
+
+
+def _wrap_deg(angle):
+    return (angle + 180.) % 360. - 180.
+
+
 def drive_leg(link, imu, ranger, *, distance_m, target_deg=0., tolerance_m=.015,
               speed_mps=.15, chunk_ms=(100, 400), deadband_deg=1.5,
-              ms_per_deg=45., min_z_mm=350., stall_chunks=3, lost_frames=3,
-              timeout_s=90.):
+              ms_per_deg=45., yaw_scale=1., min_z_mm=350., stall_chunks=3,
+              lost_frames=3, timeout_s=90.):
     """按前摄测距前进 distance_m，航向保持在 target_deg，返回 (位移 m, 停车距离 mm)。"""
     start = ranger.measure()
     if start is None:
@@ -51,7 +62,8 @@ def drive_leg(link, imu, ranger, *, distance_m, target_deg=0., tolerance_m=.015,
         ms = round(min(chunk_ms[1], max(chunk_ms[0], remaining / max(speed_mps, .06) * 1000)))
         move("go", ms, link=link)
         error = correct_heading(imu, link, target_deg=target_deg, deadband_deg=deadband_deg,
-                                ms_per_deg=ms_per_deg, max_pulse_ms=300, attempts=3)
+                                ms_per_deg=ms_per_deg, yaw_scale=yaw_scale,
+                                max_pulse_ms=300, attempts=3)
         fix = ranger.measure()
         if fix is None:
             lost += 1
@@ -76,6 +88,46 @@ def drive_leg(link, imu, ranger, *, distance_m, target_deg=0., tolerance_m=.015,
         if fix.z_mm < min_z_mm:
             raise RuntimeError(f"与墙标距离仅 {fix.z_mm:.0f} mm，保持停车")
     return travelled_m, last_z
+
+
+def drive_to_board(*, imu, link, ranger, east_m=EAST_M, north_m=NORTH_M, turn_deg=TURN_DEG,
+                   tolerance_m=.015, speed_mps=.15, chunk_ms=400, deadband_deg=1.5,
+                   ms_per_deg=45., yaw_scale=1., min_z_mm=350., log=_log, on_phase=None):
+    """跑完整条南侧路线（前摄测距闭环 + 陀螺转向），返回最终航向偏差（度）。
+
+    供总控直接调用：串口、IMU 和前摄由调用方打开，路线本身只负责运动。
+    on_phase 在每段结束、车已停稳后以 "before_turn" / "after_turn" / "end_north"
+    调用一次；它只读传感器、不发运动，默认 None。
+    """
+    initial_tag = ranger.tag_id
+    log("== 东行（前摄测距闭环）==")
+    travelled, final_z = drive_leg(
+        link, imu, ranger, distance_m=east_m, tolerance_m=tolerance_m,
+        speed_mps=speed_mps, chunk_ms=(100, chunk_ms), deadband_deg=deadband_deg,
+        ms_per_deg=ms_per_deg, yaw_scale=yaw_scale, min_z_mm=min_z_mm)
+    log(f"东行完成：实测位移 {travelled * 100:.1f} cm，距墙标 {final_z:.0f} mm。")
+    if on_phase:
+        on_phase("before_turn")
+    log("== 原地左转 ==")
+    turn_error = turn_to(turn_deg, imu=imu, link=link, deadband_deg=1.,
+                         fine_ms_per_deg=ms_per_deg, yaw_scale=yaw_scale)
+    log(f"转向完成，目标 {turn_deg:+.1f}°，偏差 {turn_error:+.1f}°。")
+    if on_phase:
+        on_phase("after_turn")
+    # 转向后前方换了一面墙；调用方没指定标签时，北行重新锁定第一块读到的墙标。
+    ranger.tag_id = initial_tag
+    log("== 北行（前摄测距闭环）==")
+    travelled, final_z = drive_leg(
+        link, imu, ranger, distance_m=north_m, target_deg=turn_deg,
+        tolerance_m=tolerance_m, speed_mps=speed_mps, chunk_ms=(100, chunk_ms),
+        deadband_deg=deadband_deg, ms_per_deg=ms_per_deg, yaw_scale=yaw_scale,
+        min_z_mm=min_z_mm)
+    log(f"北行完成：实测位移 {travelled * 100:.1f} cm，距墙标 {final_z:.0f} mm。")
+    if on_phase:
+        on_phase("end_north")
+    error = _wrap_deg(turn_deg - read_heading(imu, yaw_scale))
+    log(f"南侧路线完成，最终航向偏差 {error:+.1f}°。")
+    return error
 
 
 def main():
@@ -146,7 +198,8 @@ def main():
                         link, imu, ranger, distance_m=args.east_cm / 100,
                         tolerance_m=args.tolerance_cm / 100, speed_mps=args.speed,
                         chunk_ms=(100, args.chunk_ms), deadband_deg=args.deadband_deg,
-                        ms_per_deg=args.ms_per_deg, min_z_mm=args.min_z_cm * 10)
+                        ms_per_deg=args.ms_per_deg, yaw_scale=args.yaw_scale,
+                        min_z_mm=args.min_z_cm * 10)
                     print(f"东行完成：实测位移 {travelled * 100:.1f} cm，"
                           f"距墙标 {final_z:.0f} mm。", flush=True)
                 if not args.no_turn:
@@ -162,7 +215,8 @@ def main():
                         target_deg=args.turn_deg,
                         tolerance_m=args.tolerance_cm / 100, speed_mps=args.speed,
                         chunk_ms=(100, args.chunk_ms), deadband_deg=args.deadband_deg,
-                        ms_per_deg=args.ms_per_deg, min_z_mm=args.min_z_cm * 10)
+                        ms_per_deg=args.ms_per_deg, yaw_scale=args.yaw_scale,
+                        min_z_mm=args.min_z_cm * 10)
                     print(f"北行完成：实测位移 {travelled * 100:.1f} cm，"
                           f"距墙标 {final_z:.0f} mm。", flush=True)
             finally:

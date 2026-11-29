@@ -9,6 +9,7 @@
 | --- | --- | --- |
 | `move/tag_route.py` | 前进任意距离 → 原地转向 | 73 cm，左转 90° |
 | `move/south_route_tag.py` | 南侧路线：东行 → 左转 → 北行 | 73 cm，85.5°，43.5 cm |
+| `src/task.py`（总控） | 口令确认后调用 `south_route_tag.drive_to_board()` | 73 cm，85.5°，43.5 cm |
 
 两者都**不用固定毫秒数**：每走一小段停车，用前摄 PnP 量到墙标的距离，累计到位即停；
 航向只用 YbImu 的陀螺积分，不读磁力计/AHRS 航向。
@@ -164,10 +165,29 @@ travelled_m, final_z_mm = drive_by_tag(link, imu, ranger, distance_m=.73)
 ### 3.3 `drive_leg`（定距直行，可指定航向目标）
 
 `move/south_route_tag.py`，参数与 `drive_by_tag` 相同，额外多一个
-`target_deg`（默认 `0.`）。左转 85.5° 后的北行就传 `target_deg=85.5`，
-让陀螺把航向保持在转完后的方向。
+`target_deg`（默认 `0.`）和 `yaw_scale`（默认 `1.`）。左转 85.5° 后的北行就传
+`target_deg=85.5`，让陀螺把航向保持在转完后的方向。
 
-### 3.4 命令行：`move.tag_route`
+### 3.4 `drive_to_board`（整条南侧路线，总控复用）
+
+```python
+from move.south_route_tag import drive_to_board
+
+error = drive_to_board(imu=imu, link=link, ranger=ranger,
+                       east_m=.73, north_m=.435, turn_deg=85.5,
+                       on_phase=callback)
+```
+
+串口、IMU 和前摄由调用方打开；路线只负责运动，返回最终航向偏差（度）。
+两段直行都用 `drive_leg`，目标航向分别是 `0°` 和 `turn_deg`。转向后前方换了
+一面墙，若构造 `TagRanger` 时没有指定 `tag_id`，北行会自动重新锁定第一块墙标。
+
+可选 `on_phase` 在 `"before_turn"` / `"after_turn"` / `"end_north"` 三个停稳时刻
+调用，用于旁路记录（总控的 `--record` 就是复用它）。其余参数
+`tolerance_m`、`speed_mps`、`chunk_ms`、`deadband_deg`、`ms_per_deg`、`yaw_scale`、`min_z_mm`
+与 `drive_leg` 一致。
+
+### 3.5 命令行：`move.tag_route`
 
 ```bash
 python3 -m move.tag_route --help
@@ -185,6 +205,8 @@ python3 -m move.tag_route --distance-cm 73 --turn-deg 90 \
 | `--tag` | 自动 | 指定墙标 ID |
 | `--side-mm` | 取场地文件 | 墙标黑框边长 |
 | `--tolerance-cm` | `1.5` | 位移容差 |
+| `--chunk-ms` | `400` | 单段点动上限（下限固定 100） |
+| `--speed` | `.15` | 起步速度估计，米每秒 |
 | `--no-turn` | 关 | 只走直行 |
 | `--imu-port` | `/dev/ttyUSB0` | IMU 串口 |
 | `--port` | `UNO_PORT` 或 `/dev/rfcomm0` | Uno 串口 |
@@ -193,7 +215,7 @@ python3 -m move.tag_route --distance-cm 73 --turn-deg 90 \
 | `--no-avoidance` | 关 | 动作期间关闭四向避障，结束时恢复 |
 | `--dry-run` | 关 | 只打印计划 |
 
-### 3.5 命令行：`move.south_route_tag`
+### 3.6 命令行：`move.south_route_tag`
 
 ```bash
 python3 -m move.south_route_tag --config /path/to/front.json --no-avoidance
@@ -212,7 +234,7 @@ python3 -m move.south_route_tag --no-turn  --config /path/to/front.json   # 只�
 | `--speed` | `.15` | 起步速度估计 |
 | `--min-z-cm` | `35` | 与墙标最小距离 |
 | `--tolerance-cm` | `1.5` | 位移容差 |
-| 其余 | 同 3.4 | 相机、场地、IMU、航向参数、避障 |
+| 其余 | 同 3.5 | 相机、场地、IMU、航向参数、避障 |
 
 未指定 `--tag` 时，`--skip-east` 或转向后的那一段会**自动重新锁定**视野里的第一块墙标
 （转向后前方可能换了一面墙）。

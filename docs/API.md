@@ -190,11 +190,15 @@ if command[0] is not None:
 
 | 参数 | 缺省与含义 |
 | --- | --- |
-| `--dry-run` | 只打印唤醒词、窗口、路线时长、相机与密钥状态，不碰硬件。 |
+| `--dry-run` | 只打印唤醒词、口令窗口、路线距离、相机与密钥状态，不碰硬件。 |
 | `--wake-timeout S` | 每轮等用户开口的秒数，缺省 `LISTEN_TIMEOUT`（8 s）。 |
 | `--window-s S` | 唤醒后每轮最多等多久开口，缺省 7 s；一识别出文字就立即交大模型。 |
 | `--echo-guard-s S` | 播报问候后先等多久再开录音，缺省 0.6 s。 |
-| `--east-ms / --north-ms / --turn-deg` | 南侧路线参数，缺省 4760 / 2830 / 85.5，同 `move.south_route`。 |
+| `--east-cm / --north-cm / --turn-deg` | 南侧路线参数，缺省 73 / 43.5 / 85.5，前摄测距闭环，同 `move.south_route_tag`。 |
+| `--tolerance-cm` | 直行位移容差，缺省 1.5 cm。 |
+| `--chunk-ms`、`--deadband-deg`、`--ms-per-deg`、`--yaw-scale` | 测距闭环单段点动上限 400 ms、航向死区 1.5°、修正 45 ms/°、陀螺比例 1。 |
+| `--front-source`、`--front-config`、`--field`、`--side-mm` | 前摄编号（缺省 `FRONT_CAM` 或 `0`）、内参 JSON（缺省实测 `front-centered.json`）、场地墙标文件（缺省 `move/calibration/field.json`）、墙标边长（缺省取场地文件）。 |
+| `--record`、`--tag-before/--tag-after/--tag-end` | 可选旁路记录：复用路线前摄，在左转前、左转后、北行结束各测一次墙标距离写入 JSONL。 |
 | `--imu-port`、`--calibration-s`、`--port` | 缺省 `/dev/ttyUSB0`、2 s、`UNO_PORT` 或 `/dev/rfcomm0`。 |
 | `--method` | `auto`（缺省）/ `arm` / `drive`，转发给 `vision.place`。 |
 | `--top-source` | 顶摄编号或端点，缺省读环境变量 `TOP_CAM`，否则 `2`。 |
@@ -202,9 +206,10 @@ if command[0] is not None:
 
 流程与退出码：
 
-1. `wait_for_wake()` → 播报“您好，有什么事，很高兴为您服务” → 反复 `asr.listen(7)` 逐句监听。
+1. `wait_for_wake()` → 播报“您好，有什么事，很高兴为您服务” → 反复 `recognize(窗口秒数)` 逐句监听。
 2. 识别出文字就立即 `understand()` 解析；没解析出格号时播报“没有听到指令，请再说一遍”，在同一次唤醒里继续听，不要求再说唤醒词；只有噪声、没识别出文字的轮次直接跳过。
-3. 播报“开始移动” → `open_imu` + `move.south_route.drive_to_board()`（停在板子南边）。
+3. 播报“开始移动” → 打开前摄 `TagRanger` + `open_imu` + `move.south_route_tag.drive_to_board()`；
+   东行、北行都按前摄 PnP 测距闭环，航向用陀螺保持，停在板子南边。
 4. 播报“已抵达地点” → `vision.place.place_cells([cell], method=...)`。
 5. 到位播报“已抵达{cell}号位”并退出（返回 0）；未到位播报“任务结束”并返回 1。
 6. `Ctrl-C` 返回 130；链路/IMU/相机异常返回 1。未设置 `DEEPSEEK_API_KEY` 时在碰硬件前返回 2。

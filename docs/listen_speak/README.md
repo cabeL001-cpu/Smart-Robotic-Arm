@@ -178,7 +178,7 @@ listen()
 
 ```bash
 cd ~/Smart-Robotic-Arm/src
-source ~/Smart-Robotic-Arm/.venv/bin/activate
+source ~/.venvs/smart-robotic-arm/bin/activate
 python -m pip install -r listen_speak/requirements.txt
 ```
 

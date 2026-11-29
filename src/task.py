@@ -1,14 +1,16 @@
-"""总控流程：唤醒 → 听口令 → 南侧路线 → 闭环入格。
+"""总控流程：唤醒 → 听口令 → 南侧路线（前摄测距闭环）→ 闭环入格。
 
 启动后只开语音识别，听到唤醒词之前不做任何相机检测，也不驱动车和臂。
 唤醒后播报问候语，之后每识别出一句文字就立刻交给 DeepSeek 解析格号；
 没解析出格号就继续听（不要求重新说唤醒词），解析成功后依次执行：
 
-    播报“开始移动” → move.south_route → 播报“已抵达地点”
+    播报“开始移动” → move.south_route_tag 测距闭环到板南 → 播报“已抵达地点”
     → vision.place 闭环入格 → 播报“已抵达x号位” → 退出
 
+路线两段直行不再用固定毫秒：前摄 PnP 测到墙标的距离，累计走满即停；
+航向用陀螺积分保持，转向也用陀螺闭环。入格由顶摄闭环。
 避障在入口处关闭（AVOID OFF 只在本次通电有效），退出时恢复 AVOID ON。
-实车运行前把车放在 (0.17, 0.17) m、车头朝 +X，九宫格在正东、南边对齐 y=0.75 m。
+实车运行前把车放在 (0.17, 0.17) m、车头朝 +X，前摄能看到东侧墙标 3。
 
 用法（在 src 目录、已激活 venv）：
     export DEEPSEEK_API_KEY=...
@@ -33,7 +35,6 @@ from listen_speak import (
 )
 from move import MotionBlocked, avoidance
 from move.nav_sensors import open_imu
-from move.south_route import EAST_MS, NORTH_MS, TURN_DEG, drive_to_board
 from uno import DEFAULT_PORT, ReconnectLink
 
 
@@ -50,22 +51,27 @@ def parse_args():
     p.add_argument("--echo-guard-s", type=float, default=.6,
                    help="播报问候后先等多久再开录，避免录到自己的声音")
 
-    p.add_argument("--east-ms", type=int, default=EAST_MS, help="东行时长")
-    p.add_argument("--north-ms", type=int, default=NORTH_MS, help="北行时长")
-    p.add_argument("--turn-deg", type=float, default=TURN_DEG, help="原地左转角度")
-    p.add_argument("--chunk-ms", type=int, default=400, help="航向保持的直行分段")
+    p.add_argument("--east-cm", type=float, default=73., help="东行距离，前摄测距闭环")
+    p.add_argument("--north-cm", type=float, default=43.5, help="左转后北行距离，前摄测距闭环")
+    p.add_argument("--turn-deg", type=float, default=85.5, help="原地左转角度")
+    p.add_argument("--tolerance-cm", type=float, default=1.5, help="直行位移容差")
+    p.add_argument("--chunk-ms", type=int, default=400, help="测距闭环单段点动上限")
+    p.add_argument("--deadband-deg", type=float, default=1.5, help="直行航向死区")
     p.add_argument("--ms-per-deg", type=float, default=45., help="短脉冲修正的毫秒每度")
     p.add_argument("--yaw-scale", type=float, default=1., help="陀螺航向比例修正")
     p.add_argument("--imu-port", default="/dev/ttyUSB0")
     p.add_argument("--calibration-s", type=float, default=2., help="IMU 静止标定时间")
     p.add_argument("--port", default=DEFAULT_PORT)
 
-    p.add_argument("--record", help="南侧路线三阶段用前摄记录到墙标距离并写入该 JSONL 文件；缺省不记录")
-    p.add_argument("--front-config", default="/home/mooc/front-cal-97Gvip/front-centered.json",
-                   help="前摄内参 JSON（记录时用），默认刚标定好的 front-centered.json")
     p.add_argument("--front-source", default=os.environ.get("FRONT_CAM", "0"),
                    help="前摄设备，默认取环境变量 FRONT_CAM，否则 0")
-    p.add_argument("--side-mm", type=float, default=200., help="墙标黑框边长，默认 200 mm")
+    p.add_argument("--front-config", default="/home/mooc/front-cal-97Gvip/front-centered.json",
+                   help="前摄内参 JSON，测距与记录共用，默认刚标定好的 front-centered.json")
+    p.add_argument("--field", default="move/calibration/field.json",
+                   help="场地与墙标尺寸，默认 move/calibration/field.json")
+    p.add_argument("--side-mm", type=float,
+                   help="墙标黑框边长；缺省取场地文件，没有则 200 mm")
+    p.add_argument("--record", help="南侧路线三阶段用前摄记录到墙标距离并写入该 JSONL 文件；缺省不记录")
     p.add_argument("--tag-before", type=int, default=3, help="左转前记录的前方墙标 id")
     p.add_argument("--tag-after", type=int, default=1, help="左转后记录的前方墙标 id")
     p.add_argument("--tag-end", type=int, default=1, help="北行结束记录的前方墙标 id")
@@ -91,13 +97,15 @@ def describe(args):
     print(f"  唤醒词：{'、'.join(speech_config.WAKE_WORDS)}", flush=True)
     print(f"  口令窗口：{args.window_s:.1f} s，问候后等待 {args.echo_guard_s:.1f} s 再开录",
           flush=True)
-    print(f"  南侧路线：东行 {args.east_ms} ms → 左转 {args.turn_deg:.1f}° → "
-          f"北行 {args.north_ms} ms", flush=True)
+    print(f"  南侧路线：东行 {args.east_cm:.1f} cm → 左转 {args.turn_deg:.1f}° → "
+          f"北行 {args.north_cm:.1f} cm（前摄测距闭环，容差 {args.tolerance_cm:.1f} cm）",
+          flush=True)
+    print(f"  前摄：source={args.front_source}，config={args.front_config}，field={args.field}",
+          flush=True)
     print(f"  IMU：{args.imu_port}，静止标定 {args.calibration_s:.1f} s", flush=True)
     print(f"  入格：method={args.method}，顶摄 source={args.top_source}", flush=True)
     if args.record:
-        print(f"  前摄记录：写入 {args.record}（config={args.front_config}，source={args.front_source}）",
-              flush=True)
+        print(f"  前摄记录：写入 {args.record}（复用路线前摄）", flush=True)
         print(f"    记录墙标：左转前 id={args.tag_before}，左转后 id={args.tag_after}，"
               f"北行结束 id={args.tag_end}", flush=True)
     else:
@@ -133,14 +141,10 @@ def wait_for_command(args):
 
 
 class PhaseRecorder:
-    """南侧路线三阶段用前摄测距并记录到 JSONL；只读相机、不发运动，失败不中断主流程。"""
+    """南侧路线三阶段用前摄测距并记录到 JSONL；复用路线的前摄，失败不中断主流程。"""
 
-    def __init__(self, config_path, source, side_mm, record_path, tags):
-        from move.tag_route import TagRanger
-        from vision.camera import Mount
-
-        mount = Mount.load(config_path)
-        self.ranger = TagRanger(source, mount, tag_id=None, side_mm=side_mm, family="36h11")
+    def __init__(self, ranger, record_path, tags):
+        self.ranger = ranger
         self.out = open(record_path, "a", encoding="utf-8")
         self.tags = tags
 
@@ -164,7 +168,6 @@ class PhaseRecorder:
             _log(f"[记录][{moment}] 失败（不影响运动）：{error}")
 
     def close(self):
-        self.ranger.close()
         self.out.close()
 
 
@@ -193,40 +196,63 @@ def place_cell(args, link, cell):
 
 
 def run(args, link):
-    """一次完整任务：听口令 → 路线 → 入格 → 播报。返回进程退出码。"""
+    """一次完整任务：听口令 → 测距闭环路线 → 入格 → 播报。返回进程退出码。"""
+    from move.south_route_tag import drive_to_board
+    from move.tag_route import TagRanger
+    from vision.camera import Mount
+    from vision.field import Field
+
     cell = wait_for_command(args)
     say_event("moving")
-    recorder = None
-    if args.record:
-        try:
-            recorder = PhaseRecorder(args.front_config, args.front_source, args.side_mm,
-                                     args.record, {"before_turn": args.tag_before,
-                                                   "after_turn": args.tag_after,
-                                                   "end_north": args.tag_end})
-            _log(f"前摄记录已启用，写入 {args.record}。")
-        except (OSError, ValueError) as error:
-            _log(f"前摄记录不可用，跳过记录（不影响运动）：{error}")
-            recorder = None
-    phase_event = {"before_turn": "turn", "end_north": "dock"}
 
-    def on_phase(moment):
-        """阶段回调：若启用了记录则顺带测距；并在两处 AprilTag 地点播报固定提示。"""
-        if recorder is not None:
-            recorder(moment)
-        event = phase_event.get(moment)
-        if event:
-            say_event(event)
+    mount = Mount.load(args.front_config)
+    if not mount.camera_matrix:
+        raise ValueError(f"{args.front_config} 没有相机内参，前摄无法测距")
+    field = Field.load(args.field)
+    side_mm = args.side_mm
+    if side_mm is None:
+        sides = {tag["id"]: tag["side_mm"] for tag in (field.wall_tags or [])}
+        side_mm = next(iter(sides.values()), 200.)
+    _log(f"前摄闭环：source={args.front_source}，墙标边长 {side_mm:.0f} mm。")
+    ranger = TagRanger(args.front_source, mount, side_mm=side_mm, family=field.wall_family)
 
     try:
-        with open_imu(args.imu_port, args.calibration_s, 0.) as imu:
-            drive_to_board(imu=imu, link=link, east_ms=args.east_ms, north_ms=args.north_ms,
-                           turn_deg=args.turn_deg, chunk_ms=args.chunk_ms,
-                           ms_per_deg=args.ms_per_deg, yaw_scale=args.yaw_scale,
-                           log=_log, on_phase=on_phase)
+        recorder = None
+        if args.record:
+            try:
+                recorder = PhaseRecorder(ranger, args.record,
+                                         {"before_turn": args.tag_before,
+                                          "after_turn": args.tag_after,
+                                          "end_north": args.tag_end})
+                _log(f"前摄记录已启用，写入 {args.record}。")
+            except OSError as error:
+                _log(f"前摄记录不可用，跳过记录（不影响运动）：{error}")
+                recorder = None
+        phase_event = {"before_turn": "turn", "end_north": "dock"}
+
+        def on_phase(moment):
+            """阶段回调：若启用了记录则顺带测距；并在两处 AprilTag 地点播报固定提示。"""
+            if recorder is not None:
+                recorder(moment)
+            event = phase_event.get(moment)
+            if event:
+                say_event(event)
+
+        try:
+            with open_imu(args.imu_port, args.calibration_s, 0.) as imu:
+                drive_to_board(imu=imu, link=link, ranger=ranger,
+                               east_m=args.east_cm / 100, north_m=args.north_cm / 100,
+                               turn_deg=args.turn_deg,
+                               tolerance_m=args.tolerance_cm / 100,
+                               chunk_ms=args.chunk_ms, deadband_deg=args.deadband_deg,
+                               ms_per_deg=args.ms_per_deg, yaw_scale=args.yaw_scale,
+                               log=_log, on_phase=on_phase)
+        finally:
+            if recorder is not None:
+                with suppress(OSError):
+                    recorder.close()
     finally:
-        if recorder is not None:
-            with suppress(OSError):
-                recorder.close()
+        ranger.close()
     say_event("arrived")
 
     result = place_cell(args, link, cell)

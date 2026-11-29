@@ -1,4 +1,7 @@
-# 南侧路线交接说明
+# 南侧路线交接说明（开环毫秒版）
+
+> 总控 `python -m task` 已改用前摄测距闭环版 `move.south_route_tag`
+> （见 [墙标闭环路线](TAG_ROUTE.md)）。本文档保留开环毫秒版，用于对照和回退。
 
 这份说明面向接手实车的人：怎么把车摆好、怎么跑通 `python -m move.south_route`、输出怎么读、偏了怎么调、出故障怎么查。所有命令都在树莓派的 `~/Smart-Robotic-Arm/src` 目录下执行，代码本身也在树莓派上运行，Windows 只用来编辑。
 
@@ -29,7 +32,7 @@
 ## 3. 上电与连接
 
 ```bash
-source ~/Smart-Robotic-Arm/.venv/bin/activate
+source ~/.venvs/smart-robotic-arm/bin/activate
 export UNO_PORT=/dev/rfcomm0
 
 sh bt_link.sh bind                      # 树莓派重启或 HC-05 断电后需要

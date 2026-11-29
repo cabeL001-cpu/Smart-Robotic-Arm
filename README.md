@@ -1,8 +1,13 @@
 # Smart-Robotic-Arm · 银立方实验机器人
 
-树莓派通过 HC-05 蓝牙控制 Uno。Uno 驱动麦克纳姆四轮底盘、两台 MG995 舵机并轮询四个 SR09 避障探头。小车用 IMU 从启动零点出发，在目标附近扫描前摄墙标，测量车心并微调，遇障后锁停。随车顶摄用于九宫格、机械臂末端和车体定位。
+树莓派通过 HC-05 蓝牙控制 Uno。Uno 驱动麦克纳姆四轮底盘、两台 MG995 舵机并轮询四个 SR09 避障探头。
+小车启动零点出发，通过前摄像头扫描Apriltag测距，通过IMU测量角度，据此闭环走到目标地点。
+小车通过顶摄像头识别九宫格中9个格子的位置，闭环操作机械臂，将其末端放到指定的九个格子中的一个。
+小车的超声波模块检测到附近有障碍物时，小车即停下锁定。
 
-## 项目架构
+演示流程的入口是 `src/task.py`，[详见对应文档](docs/TASK.md)。
+
+## 项目数据流
 
 ```mermaid
 flowchart LR
@@ -13,7 +18,7 @@ flowchart LR
     end
 
     subgraph PI["树莓派 · Python 3（所有 Python 命令从 src/ 运行）"]
-        MHS["MHS.py<br/>任务入口"]
+        MHS["MHS.py<br/>任务 API"]
         VOICE["listen_speak<br/>识别 · 意图解析 · 播报"]
         NAV["move.navigation<br/>IMU 粗定位<br/>前摄墙标扫描<br/>视觉微调"]
         VIS["vision<br/>顶摄棋盘/末端测量<br/>前摄 PnP<br/>臂/车闭环入格"]
@@ -58,7 +63,45 @@ flowchart LR
     UNO --> SONAR
 ```
 
-`MHS` 负责任务分派，`move`、`vision`、`arm`、`listen_speak` 提供具体能力；底盘与关节命令经 HC-05 交给 Uno，两台相机和 IMU 各自通过 USB 接入树莓派。各模块的调用关系与返回格式见[系统接口手册](docs/API.md)和[模块入口](docs/README.md)。
+
+## 文件结构
+
+```
+    Smart-Robotic-Arm/
+    ├── README.md        总览：架构图、简介、快速开始
+    ├── AGENTS.md        项目背景与编程规范
+    ├── src/             全部源码（Python + Arduino）
+    └── docs/            全部文档与索引（INDEX.md）
+
+```
+
+完整文档与代码清单见 [文档与代码索引](docs/INDEX.md)。
+
+## 简介
+
+
+### 1. 树莓派与 Uno 板通信
+
+树莓派通过 HC-05 蓝牙串口向 Uno 发一行 ASCII 命令，操作小车与机械臂；
+如发送 `ARM 肩脉宽 肘脉宽` 使机械臂移动，发送 `GO 250` 驱动小车
+
+### 2. 小车闭环移动
+
+`move.heading` 把长直行切成短段，每段停车用 YbImu 陀螺积分测航向，偏差超过死区就原地小脉冲转回；转向同样用陀螺仪闭环。
+`move.south_route_tag` 再用前摄 AprilTag 的 PnP 距离做定距闭环。
+
+### 3. 机械臂闭环移动
+
+机械臂两自由度、平面内转动。`arm` 模块做逆解和限位检查；`vision.servo` 用顶摄看末端标签或印刷角标，按指尖像素误差做雅可比迭代，把末端送到九宫格格心。
+
+### 4. 避障模块
+
+车身四周各一个 SR09 超声。Uno 在运动前按方向检查，距离小于 300 mm 或探头无有效回波就切断四轮并返回回 `ERR OBSTACLE` / `ERR SONAR`。
+可用 `AVOID ON|OFF` 开关此模块。
+
+### 5. 语音模块
+
+`listen_speak` 用 Vosk 离线小模型做中文识别，唤醒词是“小伙小伙”；识别文本交给 DeepSeek api 解析成 `(格号, 动作)`返回并用扬声器播报。
 
 ## 快速开始
 
@@ -101,46 +144,3 @@ python -m move.sonar scan
 `move stop` 应打印「Uno 已确认停车。」，`sonar scan` 应依次列出前、后、左、右四个探头地址。开动前先完成[小车标定](docs/move/CALIBRATION.md)和[机械臂标定](docs/arm/CALIBRATION.md)。
 
 > 实车动作前架空四轮并确认场地畅通。Uno 与树莓派通过 USB 相连时不要驱动舵机；机械臂舵机必须由车载主电源供电。
-
-## 文档索引
-
-| 文档 | 内容 |
-| --- | --- |
-| [系统集成与模块入口](docs/README.md) | 链路验收、各模块入口与共用 Uno 连接 |
-| [系统接口手册](docs/API.md) | 导航、底盘、机械臂、视觉、IMU、语音的调用与返回格式 |
-| [树莓派部署指南](docs/DEPLOY_RASPBERRY_PI.md) | 接线、系统与依赖、蓝牙配对、Uno 烧录、自检、故障定位 |
-| [HC-05 配对与验收](docs/BLUETOOTH_WORKFLOW.md) | 配对、绑定 `/dev/rfcomm0`、停车回执检查 |
-| [标定实践记录](docs/CALIBRATION_PRACTICE.md) | 顶摄、机械臂和闭环入格的实测过程与误差记录 |
-| [小车标定与运行](docs/move/CALIBRATION.md) | A/B/C/D 与任意坐标、前摄、IMU、轮速和避障参数 |
-| [四轮与避障说明](docs/move/README.md) | Uno 固件、接线、点动测试和四向超声 |
-| [IMU 采样与回放](docs/move/imu/README.md) | YbImu 采样、记录、回放与视觉位姿修正 |
-| [南侧验收路线](docs/move/SOUTH_ROUTE.md) | 固定路线的坐标、命令和验收指标 |
-| [墙标闭环路线](docs/move/TAG_ROUTE.md) | 前摄墙标测距直行与 IMU 转向 |
-| [相机设置与视觉示例](docs/vision/README.md) | 顶摄/前摄取流、角标识别、测量和闭环命令 |
-| [机械臂接口](docs/arm/README.md) | 两轴规划、关节输出与独立运行 |
-| [机械臂使用示例](docs/arm/USAGE.md) | 常用命令与调用示例 |
-| [机械臂标定与到位](docs/arm/CALIBRATION.md) | 两轴限位、顶摄指尖标定和九宫格到位 |
-| [语音接口与自测](docs/listen_speak/README.md) | 语音识别、意图解析、播报与自测 |
-| [总控流程与现场操作](docs/TASK.md) | `task.py` 总控：唤醒、口令解析、南侧路线、闭环入格与验收清单 |
-
-## 代码索引
-
-| 路径 | 职责 |
-| --- | --- |
-| [`src/MHS.py`](src/MHS.py) | 任务级入口：`listen`、`say`、`move`、`arm`、`open_uno`、`open_navigation`、`dispatch` |
-| [`src/task.py`](src/task.py) | 总控入口：唤醒 → 口令解析 → 南侧路线 → 闭环入格，全程语音播报 |
-| [`src/uno.py`](src/uno.py) | HC-05/Uno 串口、回执超时与断线重连 |
-| [`src/move/__main__.py`](src/move/__main__.py) | 四轮动作命令，如 `python -m move go/stop/m1…` |
-| [`src/move/navigation.py`](src/move/navigation.py) | 启动零点导航：IMU 粗定位、前摄整圈扫描、停车后视觉微调 |
-| [`src/move/imu/`](src/move/imu/) · [`heading.py`](src/move/heading.py) | IMU 采样/回放、航向保持直行与原地转向 |
-| [`src/move/move.ino`](src/move/move.ino) · [`move_func.ino`](src/move/move_func.ino) · [`arm_control.ino`](src/move/arm_control.ino) | Uno 固件：四轮、两轴舵机、四向超声与受阻锁停 |
-| [`src/move/board_route.py`](src/move/board_route.py) · [`tag_route.py`](src/move/tag_route.py) · [`south_route.py`](src/move/south_route.py) | 九宫格周围路径、墙标闭环路线和南侧验收脚本 |
-| [`src/move/tag_route_pose_record.py`](src/move/tag_route_pose_record.py) | 前摄墙标闭环测距与位姿记录（南侧路线三阶段旁路记录） |
-| [`src/vision/`](src/vision/) | 取流、标签/印刷角标检测、单应与平面；顶摄测末端和车心，臂/车闭环入格，前摄 PnP 测车心 |
-| [`src/arm/`](src/arm/) | 两轴逆解、关节限位、独立点动与格心规划 CLI |
-| [`src/listen_speak/`](src/listen_speak/) | Vosk 识别、口令解析、Piper/Edge TTS 播报 |
-| [`src/bt_link.sh`](src/bt_link.sh) | 把已配对的 HC-05 绑定成 `/dev/rfcomm0` |
-| [`src/board_targets.json`](src/board_targets.json) · [`src/vision/board_reference.json`](src/vision/board_reference.json) | 九宫格印刷数字目标和车体重定位参考像素 |
-| [`src/move/calibration/`](src/move/calibration/) · [`src/move/arm_limits.h`](src/move/arm_limits.h) | 导航/前摄/场地参数与 Uno 舵机限位 |
-
-`src/move` 同时是 Arduino 草图目录，目录名必须保留为 `move`；`move.ino`、`move_func.ino`、`arm_control.ino` 和 `sonar.cpp` 由 Arduino 合并编译。测试夹具位于 `src/vision/fixtures/`，Uno 台架测试位于 `src/move/tests/`。
